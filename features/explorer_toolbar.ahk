@@ -18,7 +18,7 @@ RegisterExplorerToolbar(cfg) {
     if !cfg.ExplorerToolbar.Enabled
         return
 
-    _CreateToolbarGui()
+    ; 延迟创建（Lazy Init）：开机/未打开资源管理器时不创建 GUI 窗口，仅启动轻量同步定时器
     gToolbar.timerRunning := true
     SetTimer(_SyncToolbarPosition, 120)
 }
@@ -65,8 +65,8 @@ _CreateToolbarGui() {
         }
     }
 
-    ; 仅测量尺寸后先保持隐藏
-    g.Show("AutoSize Hide NoActivate")
+    ; 仅测算窗口尺寸并保持隐藏（不可与 NoActivate 同传，否则 NoActivate 会覆盖 Hide 导致直接居中显示）
+    g.Show("x-32000 y-32000 AutoSize Hide")
     try WinSetTransparent(242, g.Hwnd)
 
     gToolbar.gui := g
@@ -74,9 +74,27 @@ _CreateToolbarGui() {
     gToolbar.visible := false
 }
 
+_IsHwndVisible(hwnd) {
+    if !hwnd
+        return false
+    return DllCall("user32\IsWindowVisible", "Ptr", hwnd, "Int") != 0
+}
+
+; 检查窗口是否真实可见且未被 DWM 隐藏（排除 Win11 预加载或非当前虚拟桌面上的 Cloaked 窗口）
+_IsWindowActuallyVisible(hwnd) {
+    if !_IsHwndVisible(hwnd)
+        return false
+    cloaked := 0
+    ; DWMWA_CLOAKED = 14
+    hr := DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4, "Int")
+    if (hr = 0 && cloaked != 0)
+        return false
+    return true
+}
+
 _HideToolbar() {
     global gToolbar
-    if (gToolbar.visible && gToolbar.gui != "") {
+    if (gToolbar.hwnd && gToolbar.gui != "" && (gToolbar.visible || _IsHwndVisible(gToolbar.hwnd))) {
         try gToolbar.gui.Hide()
         gToolbar.visible := false
         gToolbar.lastX := -99999
@@ -111,7 +129,7 @@ _GetWindowDpiScale(hwnd) {
 
 _SyncToolbarPosition() {
     global gToolbar
-    if (!gToolbar.hwnd || !gToolbar.cfg)
+    if (!gToolbar.cfg)
         return
 
     ; 安全模式暂停时自动隐藏快捷条
@@ -126,8 +144,8 @@ _SyncToolbarPosition() {
         return
     }
 
-    ; 仅在资源管理器（CabinetWClass / ExploreWClass）处于前台时贴附显示
-    if !IsExplorerHwnd(fg) {
+    ; 仅在真实可见且未被 DWM Cloaked 的资源管理器处于前台时贴附显示
+    if (!IsExplorerHwnd(fg) || !_IsWindowActuallyVisible(fg)) {
         _HideToolbar()
         return
     }
@@ -150,6 +168,13 @@ _SyncToolbarPosition() {
         return
     }
 
+    ; 首次命中有效前台资源管理器时才按需创建悬浮条 GUI
+    if (!gToolbar.hwnd) {
+        _CreateToolbarGui()
+        if (!gToolbar.hwnd)
+            return
+    }
+
     barW := 0, barH := 0
     try WinGetPos(, , &barW, &barH, gToolbar.hwnd)
     if (barW <= 0)
@@ -169,7 +194,7 @@ _SyncToolbarPosition() {
 
     gToolbar.targetHwnd := fg
 
-    if (!gToolbar.visible) {
+    if (!gToolbar.visible || !_IsHwndVisible(gToolbar.hwnd)) {
         ; 使用 SetWindowPos 原子完成物理像素定位 + 置顶 + 无激活显示，彻底消除首帧居中闪烁
         ; HWND_TOPMOST(-1), SWP_NOSIZE(0x0001) | SWP_NOACTIVATE(0x0010) | SWP_SHOWWINDOW(0x0040)
         DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", -1,
