@@ -1,5 +1,5 @@
 #Requires AutoHotkey v2.0
-; features/explorer_toolbar.ahk - 零注入 Explorer 贴附悬浮快捷条（挂在资源管理器标题栏右侧空白区）
+; features/explorer_toolbar.ahk - 零注入 Explorer 贴附悬浮快捷条（PerMonitorV2 物理坐标 + WinEventHook 实时跟随）
 
 global gToolbar := {
     cfg: "",
@@ -9,7 +9,12 @@ global gToolbar := {
     targetHwnd: 0,
     lastX: -99999,
     lastY: -99999,
-    timerRunning: false
+    createdDpi: 0,
+    dragging: false,
+    hookSys: 0,
+    hookLoc: 0,
+    cbSys: 0,
+    cbLoc: 0
 }
 
 RegisterExplorerToolbar(cfg) {
@@ -18,9 +23,103 @@ RegisterExplorerToolbar(cfg) {
     if !cfg.ExplorerToolbar.Enabled
         return
 
-    ; 延迟创建（Lazy Init）：开机/未打开资源管理器时不创建 GUI 窗口，仅启动轻量同步定时器
-    gToolbar.timerRunning := true
-    SetTimer(_SyncToolbarPosition, 120)
+    ; 延迟创建（Lazy Init）：启动时不创建 GUI，仅注册轻量 WinEventHook 与低频兜底巡检
+    _InstallToolbarWinEventHooks()
+    OnExit(_CleanupToolbarHooks)
+    SetTimer(_SyncToolbarPosition, 400)
+}
+
+_InstallToolbarWinEventHooks() {
+    global gToolbar
+    ; WINEVENT_OUTOFCONTEXT(0x0000) | WINEVENT_SKIPOWNPROCESS(0x0002)
+    flags := 0x0002
+
+    ; Hook 1: 前台切换(0x0003) / 拖放开始(0x000A) / 拖放结束(0x000B) / 最小化(0x0016-0x0017)
+    gToolbar.cbSys := CallbackCreate(_OnToolbarSysEvent, "Fast", 7)
+    gToolbar.hookSys := DllCall(
+        "user32\SetWinEventHook",
+        "UInt", 0x0003, "UInt", 0x0017,
+        "Ptr", 0, "Ptr", gToolbar.cbSys,
+        "UInt", 0, "UInt", 0, "UInt", flags,
+        "Ptr"
+    )
+
+    ; Hook 2: 窗口销毁(0x8001) 与 窗口位置变化(0x800B) —— 拖动/缩放每帧实时跟随
+    gToolbar.cbLoc := CallbackCreate(_OnToolbarLocEvent, "Fast", 7)
+    gToolbar.hookLoc := DllCall(
+        "user32\SetWinEventHook",
+        "UInt", 0x8001, "UInt", 0x800B,
+        "Ptr", 0, "Ptr", gToolbar.cbLoc,
+        "UInt", 0, "UInt", 0, "UInt", flags,
+        "Ptr"
+    )
+}
+
+_CleanupToolbarHooks(*) {
+    global gToolbar
+    if (gToolbar.hookSys) {
+        try DllCall("user32\UnhookWinEvent", "Ptr", gToolbar.hookSys)
+        gToolbar.hookSys := 0
+    }
+    if (gToolbar.hookLoc) {
+        try DllCall("user32\UnhookWinEvent", "Ptr", gToolbar.hookLoc)
+        gToolbar.hookLoc := 0
+    }
+    if (gToolbar.cbSys) {
+        try CallbackFree(gToolbar.cbSys)
+        gToolbar.cbSys := 0
+    }
+    if (gToolbar.cbLoc) {
+        try CallbackFree(gToolbar.cbLoc)
+        gToolbar.cbLoc := 0
+    }
+}
+
+_TriggerSyncNow() {
+    _SyncToolbarPosition()
+}
+
+_OnToolbarSysEvent(hHook, event, hwnd, idObject, idChild, threadId, time) {
+    global gToolbar
+    ; 仅关注前台切换、拖放起止、最小化/恢复
+    if (event = 0x000A) { ; EVENT_SYSTEM_MOVESIZESTART
+        if (hwnd && IsExplorerHwnd(hwnd)) {
+            gToolbar.dragging := true
+            if (hwnd != gToolbar.targetHwnd)
+                SetTimer(_TriggerSyncNow, -1)
+        }
+        return
+    }
+    if (event = 0x000B) { ; EVENT_SYSTEM_MOVESIZEEND
+        if (gToolbar.dragging || (hwnd && hwnd = gToolbar.targetHwnd)) {
+            gToolbar.dragging := false
+            SetTimer(_TriggerSyncNow, -1)
+        }
+        return
+    }
+    if (event = 0x0003 || event = 0x0016 || event = 0x0017) {
+        SetTimer(_TriggerSyncNow, -1)
+    }
+}
+
+_OnToolbarLocEvent(hHook, event, hwnd, idObject, idChild, threadId, time) {
+    global gToolbar
+    ; 严格过滤非顶层窗口事件（OBJID_WINDOW = 0, CHILDID_SELF = 0），忽略鼠标光标和子控件噪声
+    if (idObject != 0 || idChild != 0 || !hwnd)
+        return
+
+    if (event = 0x800B) { ; EVENT_OBJECT_LOCATIONCHANGE
+        if (gToolbar.visible && gToolbar.hwnd && hwnd = gToolbar.targetHwnd) {
+            _FastRepositionToolbar(hwnd)
+        }
+        return
+    }
+
+    if (event = 0x8001) { ; EVENT_OBJECT_DESTROY
+        if (hwnd = gToolbar.targetHwnd) {
+            SetTimer(_TriggerSyncNow, -1)
+        }
+    }
 }
 
 _IsSystemDarkMode() {
@@ -32,46 +131,76 @@ _IsSystemDarkMode() {
     }
 }
 
-_CreateToolbarGui() {
+_GetWindowDpi(hwnd) {
+    try {
+        dpi := DllCall("user32\GetDpiForWindow", "Ptr", hwnd, "UInt")
+        if (dpi > 0)
+            return dpi
+    }
+    return A_ScreenDPI
+}
+
+; 使用 Per-Monitor V2 (-4) 线程 DPI 上下文创建悬浮条，确保双屏不同缩放（如 125% + 100%）下使用统一物理像素坐标
+_CreateToolbarGui(targetDpi) {
     global gToolbar
     if (gToolbar.gui != "") {
         try gToolbar.gui.Destroy()
+        gToolbar.gui := ""
+        gToolbar.hwnd := 0
+        gToolbar.visible := false
     }
 
+    scale := targetDpi / 96.0
     isDark := _IsSystemDarkMode()
     bgColor := isDark ? "202020" : "F3F3F3"
     txtColor := isDark ? "F0F0F0" : "1F1F1F"
 
-    ; +E0x08000000 = WS_EX_NOACTIVATE：显示与点击时不抢夺资源管理器焦点
-    g := Gui("+ToolWindow -Caption +AlwaysOnTop +E0x08000000", "WinExtToolbar")
-    g.BackColor := bgColor
-    g.SetFont("s9 c" txtColor, "Segoe UI")
-    g.MarginX := 2
-    g.MarginY := 2
+    pad := Max(2, Round(2 * scale))
+    gap := Max(2, Round(3 * scale))
+    btnW := Round(54 * scale)
+    btnH := Round(24 * scale)
+    ; AHK SetFont 按 A_ScreenDPI 计算像素字号，按 targetDpi / A_ScreenDPI 折算确保双屏字号比例一致
+    fontPt := Max(6.5, Round(9 * targetDpi / A_ScreenDPI, 1))
 
-    btnTerm := g.Add("Button", "x2 y2 w54 h24", "终端")
-    btnTerm.OnEvent("Click", _OnToolbarTerminalClick)
+    prevDpiCtx := DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
+    try {
+        ; -DPIScale 配合显式物理像素尺寸，避免多屏混合缩放下被系统二次缩放
+        ; +E0x08000000 = WS_EX_NOACTIVATE：显示与点击时不抢夺资源管理器焦点
+        g := Gui("+ToolWindow -Caption +AlwaysOnTop -DPIScale +E0x08000000", "WinExtToolbar")
+        g.BackColor := bgColor
+        g.SetFont("s" fontPt " c" txtColor, "Segoe UI")
+        g.MarginX := pad
+        g.MarginY := pad
 
-    btnFilter := g.Add("Button", "x+3 yp w54 h24", "筛选")
-    btnFilter.OnEvent("Click", _OnToolbarFilterClick)
+        btnTerm := g.Add("Button", Format("x{1} y{1} w{2} h{3}", pad, btnW, btnH), "终端")
+        btnTerm.OnEvent("Click", _OnToolbarTerminalClick)
 
-    btnMenu := g.Add("Button", "x+3 yp w54 h24", "菜单 ▾")
-    btnMenu.OnEvent("Click", _OnToolbarMenuClick)
+        btnFilter := g.Add("Button", Format("x+{1} yp w{2} h{3}", gap, btnW, btnH), "筛选")
+        btnFilter.OnEvent("Click", _OnToolbarFilterClick)
 
-    ; 深色模式下启用原生 DarkMode_Explorer 按钮主题，避免深底白按钮割裂
-    if (isDark) {
-        for btn in [btnTerm, btnFilter, btnMenu] {
-            try DllCall("uxtheme\SetWindowTheme", "Ptr", btn.Hwnd, "WStr", "DarkMode_Explorer", "Ptr", 0)
+        btnMenu := g.Add("Button", Format("x+{1} yp w{2} h{3}", gap, btnW, btnH), "菜单 ▾")
+        btnMenu.OnEvent("Click", _OnToolbarMenuClick)
+
+        if (isDark) {
+            for btn in [btnTerm, btnFilter, btnMenu] {
+                try DllCall("uxtheme\SetWindowTheme", "Ptr", btn.Hwnd, "WStr", "DarkMode_Explorer", "Ptr", 0)
+            }
         }
+
+        ; 仅测算窗口物理尺寸并保持隐藏（严禁与 NoActivate 同传）
+        g.Show("x-32000 y-32000 AutoSize Hide")
+        try WinSetTransparent(242, g.Hwnd)
+
+        gToolbar.gui := g
+        gToolbar.hwnd := g.Hwnd
+        gToolbar.visible := false
+        gToolbar.createdDpi := targetDpi
+        gToolbar.lastX := -99999
+        gToolbar.lastY := -99999
+    } finally {
+        if (prevDpiCtx)
+            DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", prevDpiCtx, "Ptr")
     }
-
-    ; 仅测算窗口尺寸并保持隐藏（不可与 NoActivate 同传，否则 NoActivate 会覆盖 Hide 导致直接居中显示）
-    g.Show("x-32000 y-32000 AutoSize Hide")
-    try WinSetTransparent(242, g.Hwnd)
-
-    gToolbar.gui := g
-    gToolbar.hwnd := g.Hwnd
-    gToolbar.visible := false
 }
 
 _IsHwndVisible(hwnd) {
@@ -92,8 +221,10 @@ _IsWindowActuallyVisible(hwnd) {
     return true
 }
 
-_HideToolbar() {
+_HideToolbar(clearDragging := false) {
     global gToolbar
+    if (clearDragging)
+        gToolbar.dragging := false
     if (gToolbar.hwnd && gToolbar.gui != "" && (gToolbar.visible || _IsHwndVisible(gToolbar.hwnd))) {
         try gToolbar.gui.Hide()
         gToolbar.visible := false
@@ -102,8 +233,8 @@ _HideToolbar() {
     }
 }
 
-; 获取窗口真实可见边框（自动消除 Win11 最大化与透明阴影边界偏移）
-_GetVisibleWindowRect(hwnd) {
+; 在 Per-Monitor V2 上下文中读取真实物理可见边框（消除最大化边界与跨屏 DPI 虚拟化偏移）
+_GetVisibleWindowRectPhysical(hwnd) {
     rect := Buffer(16, 0)
     ; DWMWA_EXTENDED_FRAME_BOUNDS = 9
     hr := DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 9, "Ptr", rect, "UInt", 16, "Int")
@@ -118,13 +249,46 @@ _GetVisibleWindowRect(hwnd) {
     return { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h }
 }
 
-_GetWindowDpiScale(hwnd) {
+; 拖动过程中的超轻量帧级重定位（无 COM、无冗余检查，在 PerMonitorV2 物理像素坐标下原子移动）
+_FastRepositionToolbar(fg) {
+    global gToolbar
+    if (!gToolbar.hwnd || !gToolbar.cfg)
+        return
+
+    prevDpiCtx := DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
     try {
-        dpi := DllCall("user32\GetDpiForWindow", "Ptr", hwnd, "UInt")
-        if (dpi > 0)
-            return dpi / 96.0
+        rect := _GetVisibleWindowRectPhysical(fg)
+        scale := _GetWindowDpi(fg) / 96.0
+        if (rect.width < Round(520 * scale)) {
+            _HideToolbar()
+            return
+        }
+
+        barW := 0, barH := 0
+        WinGetPos(, , &barW, &barH, gToolbar.hwnd)
+        if (barW <= 0)
+            return
+
+        targetX := rect.right - Round(gToolbar.cfg.ExplorerToolbar.OffsetRight * scale) - barW
+        targetY := rect.top + Round(gToolbar.cfg.ExplorerToolbar.OffsetTop * scale)
+        if (targetX < rect.left + Round(180 * scale)) {
+            _HideToolbar()
+            return
+        }
+
+        if (Abs(targetX - gToolbar.lastX) >= 1 || Abs(targetY - gToolbar.lastY) >= 1) {
+            ; SWP_NOSIZE(0x0001) | SWP_NOZORDER(0x0004) | SWP_NOACTIVATE(0x0010)
+            DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", 0,
+                "Int", targetX, "Int", targetY, "Int", 0, "Int", 0, "UInt", 0x0001 | 0x0004 | 0x0010)
+            gToolbar.lastX := targetX
+            gToolbar.lastY := targetY
+        }
+    } catch {
+        ; 拖动过程中若窗口刚好销毁，交由下一次全量同步处理
+    } finally {
+        if (prevDpiCtx)
+            DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", prevDpiCtx, "Ptr")
     }
-    return A_ScreenDPI / 96.0
 }
 
 _SyncToolbarPosition() {
@@ -134,79 +298,80 @@ _SyncToolbarPosition() {
 
     ; 安全模式暂停时自动隐藏快捷条
     if (A_IsSuspended) {
-        _HideToolbar()
+        _HideToolbar(true)
         return
     }
 
     fg := WinExist("A")
     if !fg {
-        _HideToolbar()
+        _HideToolbar(true)
         return
     }
 
     ; 仅在真实可见且未被 DWM Cloaked 的资源管理器处于前台时贴附显示
     if (!IsExplorerHwnd(fg) || !_IsWindowActuallyVisible(fg)) {
-        _HideToolbar()
+        _HideToolbar(true)
         return
     }
 
+    prevDpiCtx := DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", -4, "Ptr")
     try {
         if (WinGetMinMax(fg) = -1) {
             _HideToolbar()
             return
         }
-        rect := _GetVisibleWindowRect(fg)
+        rect := _GetVisibleWindowRectPhysical(fg)
+        curDpi := _GetWindowDpi(fg)
+        scale := curDpi / 96.0
+
+        ; 窗口过窄时隐藏，避免遮挡左侧标签页
+        if (rect.width < Round(520 * scale)) {
+            _HideToolbar()
+            return
+        }
+
+        ; 首次命中有效前台资源管理器，或非拖动状态下跨屏 DPI 变化时按目标屏 DPI 重建尺寸
+        if (!gToolbar.hwnd || (!gToolbar.dragging && gToolbar.createdDpi != curDpi)) {
+            _CreateToolbarGui(curDpi)
+            if (!gToolbar.hwnd)
+                return
+        }
+
+        barW := 0, barH := 0
+        WinGetPos(, , &barW, &barH, gToolbar.hwnd)
+        if (barW <= 0)
+            return
+
+        targetX := rect.right - Round(gToolbar.cfg.ExplorerToolbar.OffsetRight * scale) - barW
+        targetY := rect.top + Round(gToolbar.cfg.ExplorerToolbar.OffsetTop * scale)
+
+        ; 防止越出窗口左边界
+        if (targetX < rect.left + Round(180 * scale)) {
+            _HideToolbar()
+            return
+        }
+
+        gToolbar.targetHwnd := fg
+
+        if (!gToolbar.visible || !_IsHwndVisible(gToolbar.hwnd)) {
+            ; 原子完成物理像素定位 + 置顶 + 无激活显示，彻底消除首帧闪烁
+            ; HWND_TOPMOST(-1), SWP_NOSIZE(0x0001) | SWP_NOACTIVATE(0x0010) | SWP_SHOWWINDOW(0x0040)
+            DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", -1,
+                "Int", targetX, "Int", targetY, "Int", 0, "Int", 0, "UInt", 0x0001 | 0x0010 | 0x0040)
+            gToolbar.visible := true
+            gToolbar.lastX := targetX
+            gToolbar.lastY := targetY
+        } else if (Abs(targetX - gToolbar.lastX) >= 1 || Abs(targetY - gToolbar.lastY) >= 1) {
+            DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", -1,
+                "Int", targetX, "Int", targetY, "Int", 0, "Int", 0, "UInt", 0x0001 | 0x0010)
+            gToolbar.lastX := targetX
+            gToolbar.lastY := targetY
+        }
     } catch {
         _HideToolbar()
-        return
-    }
-
-    scale := _GetWindowDpiScale(fg)
-    ; 窗口过窄时隐藏，避免遮挡左侧标签页
-    if (rect.width < Round(520 * scale)) {
-        _HideToolbar()
-        return
-    }
-
-    ; 首次命中有效前台资源管理器时才按需创建悬浮条 GUI
-    if (!gToolbar.hwnd) {
-        _CreateToolbarGui()
-        if (!gToolbar.hwnd)
-            return
-    }
-
-    barW := 0, barH := 0
-    try WinGetPos(, , &barW, &barH, gToolbar.hwnd)
-    if (barW <= 0)
-        return
-
-    offsetRight := gToolbar.cfg.ExplorerToolbar.OffsetRight
-    offsetTop := gToolbar.cfg.ExplorerToolbar.OffsetTop
-
-    targetX := rect.right - Round(offsetRight * scale) - barW
-    targetY := rect.top + Round(offsetTop * scale)
-
-    ; 防止越出窗口左边界
-    if (targetX < rect.left + Round(180 * scale)) {
-        _HideToolbar()
-        return
-    }
-
-    gToolbar.targetHwnd := fg
-
-    if (!gToolbar.visible || !_IsHwndVisible(gToolbar.hwnd)) {
-        ; 使用 SetWindowPos 原子完成物理像素定位 + 置顶 + 无激活显示，彻底消除首帧居中闪烁
-        ; HWND_TOPMOST(-1), SWP_NOSIZE(0x0001) | SWP_NOACTIVATE(0x0010) | SWP_SHOWWINDOW(0x0040)
-        DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", -1,
-            "Int", targetX, "Int", targetY, "Int", 0, "Int", 0, "UInt", 0x0001 | 0x0010 | 0x0040)
-        gToolbar.visible := true
-        gToolbar.lastX := targetX
-        gToolbar.lastY := targetY
-    } else if (Abs(targetX - gToolbar.lastX) >= 1 || Abs(targetY - gToolbar.lastY) >= 1) {
-        DllCall("user32\SetWindowPos", "Ptr", gToolbar.hwnd, "Ptr", -1,
-            "Int", targetX, "Int", targetY, "Int", 0, "Int", 0, "UInt", 0x0001 | 0x0010)
-        gToolbar.lastX := targetX
-        gToolbar.lastY := targetY
+    } finally {
+        if (prevDpiCtx)
+            DllCall("user32\SetThreadDpiAwarenessContext", "Ptr", prevDpiCtx, "Ptr")
     }
 }
 
