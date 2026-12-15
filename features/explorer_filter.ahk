@@ -102,8 +102,7 @@ _MenuOpenTerm(cfg, ctx, asAdmin, *) {
 }
 
 _MenuCopyDirPath(ctx, *) {
-    A_Clipboard := ctx.path
-    NotifyInfo("已复制路径：" ctx.path)
+    CopyFolderPathToClipboard(ctx.path, false)
 }
 
 _ShortExtPreview(exts) {

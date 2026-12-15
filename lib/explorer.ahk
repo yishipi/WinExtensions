@@ -241,3 +241,13 @@ SelectPresetInExplorer(ctx, preset) {
     }
     return count
 }
+
+; 复制路径到剪贴板并提示（useForwardSlash = true 时转为 / 分隔符，方便代码/WSL 使用）
+CopyFolderPathToClipboard(path, useForwardSlash := false) {
+    if (path = "")
+        return false
+    out := useForwardSlash ? StrReplace(path, "\", "/") : path
+    A_Clipboard := out
+    NotifyInfo("已复制路径：" out)
+    return true
+}

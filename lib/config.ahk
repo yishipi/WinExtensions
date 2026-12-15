@@ -22,6 +22,7 @@ GetDefaultConfigContent() {
         "IgnoreDirs=.git;node_modules;target;dist;build;.venv;__pycache__;.idea;.vscode`n`n"
         "[ExplorerToolbar]`n"
         "Enabled=1`n"
+        "CopyPathHotkey=^!c`n"
         "OffsetRight=165`n"
         "OffsetTop=7`n`n"
         "[FilterPresets]`n"
@@ -107,6 +108,7 @@ LoadConfig(baseDir := "") {
         },
         ExplorerToolbar: {
             Enabled: _ParseBool(_MapGet(secToolbar, "Enabled", "1"), true),
+            CopyPathHotkey: Trim(_MapGet(secToolbar, "CopyPathHotkey", "^!c")),
             OffsetRight: _ParseInt(_MapGet(secToolbar, "OffsetRight", "165"), 165, 20, 800),
             OffsetTop: _ParseInt(_MapGet(secToolbar, "OffsetTop", "7"), 7, 0, 200)
         },

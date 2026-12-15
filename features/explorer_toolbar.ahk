@@ -20,6 +20,18 @@ global gToolbar := {
 RegisterExplorerToolbar(cfg) {
     global gToolbar
     gToolbar.cfg := cfg
+
+    ; 注册独立“复制当前路径”上下文热键（仅 Explorer / 桌面生效，不依赖悬浮条开关）
+    if (cfg.ExplorerToolbar.CopyPathHotkey != "") {
+        HotIf(IsExplorerOrDesktopActive)
+        RegisterSafeHotkey(
+            cfg.ExplorerToolbar.CopyPathHotkey,
+            _OnCopyPathHotkey,
+            "复制当前目录路径"
+        )
+        HotIf()
+    }
+
     if !cfg.ExplorerToolbar.Enabled
         return
 
@@ -27,6 +39,15 @@ RegisterExplorerToolbar(cfg) {
     _InstallToolbarWinEventHooks()
     OnExit(_CleanupToolbarHooks)
     SetTimer(_SyncToolbarPosition, 400)
+}
+
+_OnCopyPathHotkey(*) {
+    ctx := CaptureExplorerContext()
+    if !ctx.ok {
+        NotifyWarn(ctx.reason != "" ? ctx.reason : "无法获取当前目录路径")
+        return
+    }
+    CopyFolderPathToClipboard(ctx.path, false)
 }
 
 _InstallToolbarWinEventHooks() {
@@ -158,6 +179,7 @@ _CreateToolbarGui(targetDpi) {
     pad := Max(2, Round(2 * scale))
     gap := Max(2, Round(3 * scale))
     btnW := Round(54 * scale)
+    copyBtnW := Round(68 * scale)
     btnH := Round(24 * scale)
     ; AHK SetFont 按 A_ScreenDPI 计算像素字号，按 targetDpi / A_ScreenDPI 折算确保双屏字号比例一致
     fontPt := Max(6.5, Round(9 * targetDpi / A_ScreenDPI, 1))
@@ -178,11 +200,14 @@ _CreateToolbarGui(targetDpi) {
         btnFilter := g.Add("Button", Format("x+{1} yp w{2} h{3}", gap, btnW, btnH), "筛选")
         btnFilter.OnEvent("Click", _OnToolbarFilterClick)
 
+        btnCopyPath := g.Add("Button", Format("x+{1} yp w{2} h{3}", gap, copyBtnW, btnH), "复制路径")
+        btnCopyPath.OnEvent("Click", _OnToolbarCopyPathClick)
+
         btnMenu := g.Add("Button", Format("x+{1} yp w{2} h{3}", gap, btnW, btnH), "菜单 ▾")
         btnMenu.OnEvent("Click", _OnToolbarMenuClick)
 
         if (isDark) {
-            for btn in [btnTerm, btnFilter, btnMenu] {
+            for btn in [btnTerm, btnFilter, btnCopyPath, btnMenu] {
                 try DllCall("uxtheme\SetWindowTheme", "Ptr", btn.Hwnd, "WStr", "DarkMode_Explorer", "Ptr", 0)
             }
         }
@@ -406,6 +431,16 @@ _OnToolbarFilterClick(*) {
         return
     }
     ShowQuickFilterPopup(gToolbar.cfg, ctx)
+}
+
+_OnToolbarCopyPathClick(*) {
+    ctx := _CaptureToolbarExplorerContext()
+    if !ctx.ok {
+        NotifyWarn(ctx.reason != "" ? ctx.reason : "当前视图没有可复制的物理路径")
+        return
+    }
+    ; 默认复制 Windows 反斜杠路径；按住 Shift 点击复制正斜杠 / 路径
+    CopyFolderPathToClipboard(ctx.path, GetKeyState("Shift", "P"))
 }
 
 _OnToolbarMenuClick(*) {
